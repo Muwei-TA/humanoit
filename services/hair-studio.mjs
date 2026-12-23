@@ -5,6 +5,7 @@ import {mkdir,readFile,writeFile,rename} from 'node:fs/promises'
 import {createHash} from 'node:crypto'
 import {turnaround} from '../scripts/hair-studio/turnaround.mjs'
 import {providerConfig} from './api-keys.mjs'
+import * as mcpProviders from './mcp-providers.mjs'
 import {humanoitPaths} from './humanoit-home.mjs'
 import {safeHairService} from './safe-hair.mjs'
 
@@ -31,7 +32,8 @@ async function json(fetcher,url,opts){
   }
   return body.data??body
 }
-export function createService(env,dir,fetcher=fetch){
+export function createService(env,dir,fetcher=fetch,mcp=mcpProviders){
+  const tripoMcp=()=>env.integrations?.tripoSource==='mcp'
   const project=env.FORMA_GOOGLE_PROJECT
   const model=env.FORMA_TRIPO_MODEL||'v3.5-20261108'
   const pending=new Map()
@@ -76,7 +78,22 @@ export function createService(env,dir,fetcher=fetch){
     if(!file_token)throw Error('Tripo did not return an upload token.')
     return file_token
   }
-  async function shape({image,key,extra={},sideSlot}){
+  // Same request through the user's Tripo Studio account. The slot names of
+  // the turnaround plan are the MCP view names.
+  async function shapeMcp({image,key,extra={},sideSlot,requestId}){
+    let body={model,geometry_quality:'standard',face_limit:100000,texture:false,pbr:false},views=['front'],images=[image]
+    if(key){
+      const plan=turnaround({key,views:['front',...Object.keys(extra)],sideSlot})
+      body=plan.body
+      images=[image,...Object.values(extra)]
+      if(new Set(images).size!==images.length)throw Error('Choose a different image for each camera.')
+      if(body.inputs)views=body.inputs.map(slot=>Object.keys(slot)[0])
+    }
+    const files=images.map((img,i)=>({view:views[i],...imageData(img)}))
+    return {task:await mcp.tripoSubmit({files,body,requestId,fetcher})}
+  }
+  async function shape({image,key,extra={},sideSlot,requestId}){
+    if(tripoMcp())return shapeMcp({image,key,extra,sideSlot,requestId})
     const token=env.TRIPO_API_KEY
     if(!token)throw Error('Add your Tripo key in Settings → Tripo.')
     const headers={Authorization:'Bearer '+token}
@@ -135,6 +152,13 @@ export function createService(env,dir,fetcher=fetch){
   }
   async function poll(task){
     if(!permissions().tripo)throw Error('Enable Tripo in Settings to resume this job.')
+    // The prefix marks a Tripo Studio task submitted through MCP.
+    if(typeof task==='string'&&task.startsWith('mcp-')){
+      const result=await mcp.tripoPoll({task:task.slice(4),fetcher,limit:96e6})
+      if(Buffer.isBuffer(result))return result
+      if(result.failed)throw Error('Tripo job '+result.failed+'. Review your task before resubmitting.')
+      return {progress:result.progress}
+    }
     const key=env.TRIPO_API_KEY
     if(!key||!/^[\w-]{6,120}$/.test(task))throw Error('Invalid Tripo job or missing API key.')
     const data=await json(fetcher,tripo+'/tasks/'+task,{headers:{Authorization:'Bearer '+key}})
@@ -150,7 +174,8 @@ export function createService(env,dir,fetcher=fetch){
   }
   return {submit,poll,get status(){
     const allowed=permissions()
-    return {concept:allowed.hair&&!!(env.GEMINI_API_KEY||project),shape:allowed.tripo&&!!env.TRIPO_API_KEY,
+    const shapeReady=tripoMcp()?mcp.mcpStatus().tripoMcp:!!env.TRIPO_API_KEY
+    return {concept:allowed.hair&&!!(env.GEMINI_API_KEY||project),shape:allowed.tripo&&shapeReady,
       single:allowed.single,multi:allowed.multi,model,mannequin:'P2-20260801'}
   }}
 }

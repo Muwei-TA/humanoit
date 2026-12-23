@@ -3,6 +3,7 @@ import {mkdir,readFile,rename,rm,writeFile} from 'node:fs/promises'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {providerConfig} from './api-keys.mjs'
+import * as mcpProviders from './mcp-providers.mjs'
 
 const gemini='https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent'
 const tripo='https://openapi.tripo3d.ai/v3'
@@ -84,7 +85,16 @@ async function request(fetcher,provider,url,init,limit,binary=false){
   }
 }
 
-export function createWizardService(env,dir,fetcher=fetch){
+export function createWizardService(env,dir,fetcher=fetch,mcp=mcpProviders){
+  // Tripo settings choose the saved API key (default) or Tripo MCP.
+  const viaMcp=()=>env.integrations?.tripoSource==='mcp'
+  async function relay(run){
+    try{return await run()}
+    catch(e){
+      if(e?.name==='McpError')throw new WizardError(e.message)
+      throw e
+    }
+  }
   // Reserve before the first upload. An interrupted job may already be paid.
   // Keep only a request digest and (for scans) the task ID needed to resume.
   async function once(input,signal,run){
@@ -141,11 +151,12 @@ export function createWizardService(env,dir,fetcher=fetch){
       return {image}
     })
   }
-  function authorize(multi){
+  function authorize(multi,useMcp=false){
     const flags=env.integrations
     check(flags?.tripoEnabled!==false,'Enable Tripo in Settings.')
     if(multi!==undefined)check((multi?flags?.tripoMulti:flags?.tripoSingle)!==false,
       'Enable '+(multi?'multi-view':'single-image')+' jobs in Settings → Tripo.')
+    if(useMcp)return {}
     const key=env.TRIPO_API_KEY
     check(key,'Add your Tripo key in Settings → Tripo.')
     return {Authorization:'Bearer '+key}
@@ -157,12 +168,18 @@ export function createWizardService(env,dir,fetcher=fetch){
     const views=Object.entries(images)
     check(new Set(Object.values(images)).size===views.length,'Use a different image for each view.')
     const multi=views.length>1
-    const headers=authorize(multi)
+    const useMcp=viaMcp()
+    const headers=authorize(multi,useMcp)
     const files=views.map(([view,image])=>({view,...picture(image,true)}))
     if(nodeId==='head')check(views.length===2&&images.left,'Head scans need the approved front and side views.')
     // The operation ID already includes the node. Keep the exact original
     // receipt digest when an older browser resumes a paid standard scan.
+    const geometry=nodeId==='head'?{geometry_quality:'detailed',face_limit:5000000,export_uv:false}:
+      {geometry_quality:'standard',face_limit:100000}
+    const settings={model:env.FORMA_TRIPO_MODEL||'v3.5-20261108',...geometry,texture:false,pbr:false}
     return once({requestId,images},signal,async submit=>{
+      if(useMcp)
+        return {task:await relay(()=>mcp.tripoSubmit({files,body:settings,requestId,signal,submitted:submit,fetcher}))}
       const tokens=await Promise.all(files.map(async({view,mimeType,data})=>{
         const body=new FormData()
         body.append('file',new Blob([Buffer.from(data,'base64')],{type:mimeType}),view+'.'+mimeType.slice(6))
@@ -171,10 +188,7 @@ export function createWizardService(env,dir,fetcher=fetch){
         return {[view]:uploaded.file_token}
       }))
       check(authorize(multi).Authorization===headers.Authorization,'Tripo settings changed during upload.')
-      const geometry=nodeId==='head'?{geometry_quality:'detailed',face_limit:5000000,export_uv:false}:
-        {geometry_quality:'standard',face_limit:100000}
-      const body={model:env.FORMA_TRIPO_MODEL||'v3.5-20261108',...geometry,texture:false,pbr:false,
-        ...(multi?{inputs:tokens}:{input:tokens[0].front})}
+      const body={...settings,...(multi?{inputs:tokens}:{input:tokens[0].front})}
       const url=tripo+'/generation/'+(multi?'multiview':'image')+'-to-model'
       // Once sent, a disconnect cannot cancel billing. Finish reading the
       // task ID for later recovery, even if the browser stopped polling.
@@ -186,7 +200,22 @@ export function createWizardService(env,dir,fetcher=fetch){
   }
   async function poll({task},signal){
     check(taskId(task),'Invalid Tripo task.')
-    const data=await request(fetcher,'Tripo',tripo+'/tasks/'+task,{headers:authorize(),signal},1e6)
+    // The prefix marks a Tripo Studio task. It resumes through MCP even after
+    // Settings switch back to the API key.
+    if(task.startsWith('mcp-')){
+      authorize(undefined,true)
+      const result=await relay(()=>mcp.tripoPoll({task:task.slice(4),signal,fetcher}))
+      if(Buffer.isBuffer(result)){
+        check(result.length>=20&&result.toString('latin1',0,4)==='glTF'&&result.readUInt32LE(4)===2&&result.readUInt32LE(8)===result.length,
+          'Expected a complete GLB from Tripo.')
+        return result
+      }
+      if(result.failed)throw new WizardError('Tripo task '+result.failed+'. The receipt is saved. Check the existing task before starting another.')
+      return {progress:result.progress}
+    }
+    // An existing API-key job resumes with its saved API key even when the
+    // Settings connection has since been switched to Tripo MCP.
+    const data=await request(fetcher,'Tripo',tripo+'/tasks/'+task,{headers:authorize(undefined,false),signal},1e6)
     if(data.status!=='success'){
       if(['failed','cancelled','canceled','expired','banned'].includes(data.status))
         throw new WizardError('Tripo task '+data.status+'. The receipt is saved. Check the existing task before starting another.')

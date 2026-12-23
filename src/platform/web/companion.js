@@ -24,7 +24,7 @@ const routes={
   cloth:['/api/clothing/bake'],garment:['/api/clothing/nedo/garment'],voice:['/api/voice/bake'],
   wizard:['/api/humanoit/wizard/generate','/api/humanoit/wizard/scan','/api/humanoit/wizard/poll'],
   projects:['/api/humanoit/projects','/api/humanoit/projects/hairstyles'],
-  keys:['/api/humanoit/keys'],lips:['/api/forma-lips/status','/api/forma-lips/height'],
+  keys:['/api/humanoit/keys','/api/humanoit/keys/mcp'],lips:['/api/forma-lips/status','/api/forma-lips/height'],
   hair:['/api/forma-hair/status','/api/forma-hair/concept','/api/forma-hair/shape','/api/forma-hair/poll',
     '/api/forma-hair/safe-start','/api/forma-hair/safe-poll','/api/forma-hair/safe-setup']
 }
